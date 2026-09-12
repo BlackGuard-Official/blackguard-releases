@@ -1,0 +1,86 @@
+name: Release asset guard
+
+# ── LAYER 2 of the release-integrity "never again" package (Khalid mandate, 2026-09-12) ──────────
+# The asset gate in BlackGuard-Official/BlackGuard/.github/workflows/release.yml only protects
+# releases that GO THROUGH that workflow. The 2026-09-09 incident — `v1.0.0` published out-of-band
+# with notes only and no bundle — bypassed it entirely: a gate inside a workflow cannot see an event
+# the workflow never ran on. This guard runs in the repo where releases actually LAND, so it covers
+# every publish path (workflow, human, or API).
+#
+# If a release is PUBLISHED without its bundle asset it is converted to DRAFT immediately. A draft is
+# invisible to `/releases/latest`, to the panel's asset-aware resolver (routes/bundle.ts) and to the
+# Discord changelog bot — i.e. removed from every customer-facing surface — and the red run is the
+# alarm. The invariant is the product contract: the newest PUBLISHED release on this repo IS the
+# customer bundle.
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: write
+
+jobs:
+  asset-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the release carries its bundle asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          ASSET="BlackGuard-AntiCheat-${TAG}.zip"
+          API="repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}"
+          echo "guarding release '${TAG}' — expected asset '${ASSET}'"
+
+          json=$(gh api "$API")
+          is_draft=$(echo "$json" | jq -r '.draft')
+
+          # Idempotent: a draft exposes nothing customer-facing, so there is nothing to do. This is
+          # also the state this guard itself creates, so the follow-up `edited` event is a no-op.
+          if [ "$is_draft" = "true" ]; then
+            echo "release '${TAG}' is a DRAFT — nothing customer-facing is exposed. OK."
+            exit 0
+          fi
+
+          size=$(echo "$json" | jq -r --arg n "$ASSET" '[.assets[]? | select(.name==$n)][0].size // 0')
+          if [ "${size:-0}" -gt 0 ]; then
+            echo "OK — '${TAG}' is published and carries ${ASSET} (${size} bytes)."
+            exit 0
+          fi
+
+          echo "::error::release '${TAG}' is PUBLISHED with NO ${ASSET} — this is the 2026-09-09 asset-less-release incident. Converting to DRAFT to remove it from /releases/latest, the panel resolver and the changelog bot."
+
+          # 1. Take it off every customer-facing surface, right now.
+          #    Fallback: if converting published -> draft is refused, DELETE the release (drafts and
+          #    deletions both remove it from the consumer surfaces; leaving it published is the one
+          #    outcome that must not stand).
+          if ! gh release edit "$TAG" --draft --repo "$GITHUB_REPOSITORY"; then
+            echo "::warning::could not convert '${TAG}' to a draft — DELETING the release instead so it cannot be served to customers."
+            gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY"
+            echo "::error::asset-less release '${TAG}' was PUBLISHED and has been DELETED. The tag remains; re-cut it through release.yml."
+            exit 1
+          fi
+
+          # 2. Leave the fix instructions where whoever published it is already looking.
+          printf '%s\n' \
+            '> ⚠️ **THIS RELEASE WAS AUTOMATICALLY CONVERTED TO A DRAFT.**' \
+            '> It was published without its bundle asset `'"${ASSET}"'`, which breaks the product' \
+            '> contract: the newest *published* release on this repo IS the customer bundle' \
+            '> (`/v5/bundle/latest`, `/v5/bundle/manifest` and `/v5/bundle/download` all read it).' \
+            '> Publishing without the asset tells every server updater a newer version exists while' \
+            '> the payload 404s — the 2026-09-09 incident.' \
+            '>' \
+            '> **To publish correctly:** cut the release by pushing a `vX.Y.Z` tag to' \
+            '> `BlackGuard-Official/BlackGuard`. The `release.yml` workflow there builds the bundle,' \
+            '> boots it on the real-FXServer harness, attaches the asset and sha-verifies it. Never' \
+            '> publish a release directly on this repo.' \
+            '>' \
+            '> Once the asset is attached, publish this release again.' \
+            '' > /tmp/banner.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > /tmp/body.md || : > /tmp/body.md
+          cat /tmp/banner.md /tmp/body.md > /tmp/new.md
+          gh release edit "$TAG" --draft --notes-file /tmp/new.md --repo "$GITHUB_REPOSITORY"
+
+          # 3. The alarm. A red run, deliberately — silence is how this class recurred.
+          exit 1
